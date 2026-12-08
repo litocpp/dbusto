@@ -159,7 +159,7 @@ TEST(DBusConnection, ClaimsDoNotReplaceOrQueue) {
 }
 auto binding_bus_checks(dbusto::Connection connection) -> async::coro<dbusto::Result<empty>> {
     auto object = dbusto::Object::make("/test"_str).unwrap();
-    auto state  = rstd::sync::Arc<TestPlayerState>::make();
+    auto state  = SharedTestPlayerState::make();
     EXPECT_TRUE(object.add(TestPlayer { state.clone() }).is_ok());
     EXPECT_TRUE(object.add(ReadOnly {}).is_ok());
     auto name    = connection.unique_name();
@@ -213,12 +213,12 @@ auto binding_bus_checks(dbusto::Connection connection) -> async::coro<dbusto::Re
                                : "a{sv}"_str);
         }
     }
-    EXPECT_EQ(state->volume, 0.9);
-    EXPECT_EQ(state->writes, 1);
+    EXPECT_EQ(state->lock().unwrap()->volume, 0.9);
+    EXPECT_EQ(state->lock().unwrap()->writes, 1);
     auto matched = co_await connection.add_match("type='signal',path='/test'"_str);
     if (matched.is_err()) co_return matched;
     auto changed = dbusto::PropertyMap::make();
-    changed.insert(String::make("Volume"_str), dbusto::Value::Floating(state->volume));
+    changed.insert(String::make("Volume"_str), dbusto::Value::Floating(state->lock().unwrap()->volume));
     auto notification =
         object.properties_changed(TestPlayer::dbus_interface(), rstd::move(changed));
     if (notification.is_err()) co_return Err(rstd::move(notification).unwrap_err());

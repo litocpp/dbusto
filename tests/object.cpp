@@ -28,7 +28,7 @@ auto expect_error(dbusto::Result<dbusto::Body> result, ref<str> name) -> void {
 }
 TEST(DBusObject, RegistersMultipleInterfacesAndIntrospectsOneDescription) {
     auto object = dbusto::Object::make("/test"_str).unwrap();
-    EXPECT_TRUE(object.add(TestPlayer { Arc<TestPlayerState>::make() }).is_ok());
+    EXPECT_TRUE(object.add(TestPlayer { SharedTestPlayerState::make() }).is_ok());
     EXPECT_TRUE(object.add(ReadOnly {}).is_ok());
     EXPECT_TRUE(object.add(ReadOnly {}).is_err());
     auto xml = object.introspection().unwrap();
@@ -54,7 +54,7 @@ TEST(DBusObject, RegistersMultipleInterfacesAndIntrospectsOneDescription) {
 }
 TEST(DBusObject, PropertiesGetGetAllAndSetOwnTheResults) {
     auto object = dbusto::Object::make("/test"_str).unwrap();
-    auto state  = Arc<TestPlayerState>::make();
+    auto state  = SharedTestPlayerState::make();
     ASSERT_TRUE(object.add(TestPlayer { state.clone() }).is_ok());
     auto volume = async::block_on(
         object.dispatch(property_call("Get"_str, TestPlayer::dbus_interface(), "Volume"_str)));
@@ -67,8 +67,8 @@ TEST(DBusObject, PropertiesGetGetAllAndSetOwnTheResults) {
                                                              Some(dbusto::Value::Floating(0.75)))));
     ASSERT_TRUE(set.is_ok());
     EXPECT_TRUE(set->is_empty());
-    EXPECT_EQ(state->volume, 0.75);
-    EXPECT_EQ(state->writes, 1);
+    EXPECT_EQ(state->lock().unwrap()->volume, 0.75);
+    EXPECT_EQ(state->lock().unwrap()->writes, 1);
     auto all =
         async::block_on(object.dispatch(property_call("GetAll"_str, TestPlayer::dbus_interface())));
     ASSERT_TRUE(all.is_ok());
@@ -87,7 +87,7 @@ TEST(DBusObject, PropertiesGetGetAllAndSetOwnTheResults) {
 }
 TEST(DBusObject, RejectsUnknownNamesReadOnlyWritesAndInvalidSignatures) {
     auto object = dbusto::Object::make("/test"_str).unwrap();
-    auto state  = Arc<TestPlayerState>::make();
+    auto state  = SharedTestPlayerState::make();
     ASSERT_TRUE(object.add(TestPlayer { state.clone() }).is_ok());
     expect_error(async::block_on(object.dispatch(
                      property_call("Get"_str, TestPlayer::dbus_interface(), "Unknown"_str))),
@@ -114,7 +114,7 @@ TEST(DBusObject, RejectsUnknownNamesReadOnlyWritesAndInvalidSignatures) {
     wrong_path.path = String::make("/missing"_str);
     expect_error(async::block_on(object.dispatch(rstd::move(wrong_path))),
                  "org.freedesktop.DBus.Error.UnknownObject"_str);
-    EXPECT_EQ(state->writes, 0);
+    EXPECT_EQ(state->lock().unwrap()->writes, 0);
     ASSERT_TRUE(object.add(Counter {}).is_ok());
     auto empty =
         async::block_on(object.dispatch(property_call("GetAll"_str, Counter::dbus_interface())));
@@ -131,7 +131,7 @@ TEST(DBusObject, RejectsUnknownNamesReadOnlyWritesAndInvalidSignatures) {
 }
 TEST(DBusObject, SignalsAndPropertyNotificationsFollowTheDescriptors) {
     auto object = dbusto::Object::make("/test"_str).unwrap();
-    ASSERT_TRUE(object.add(TestPlayer { Arc<TestPlayerState>::make() }).is_ok());
+    ASSERT_TRUE(object.add(TestPlayer { SharedTestPlayerState::make() }).is_ok());
     auto changed = dbusto::PropertyMap::make();
     changed.insert(String::make("Volume"_str), dbusto::Value::Floating(0.25));
     auto message = object.properties_changed(TestPlayer::dbus_interface(), rstd::move(changed));

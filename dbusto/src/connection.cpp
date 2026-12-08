@@ -140,7 +140,7 @@ struct ConnectionState {
           fields(ConnectionFields { Some(rstd::move(socket)), rstd::move(name) }),
           incoming(rstd::move(notify)),
           outgoing(rstd::move(outgoing)) {}
-    void fail(const Error& error) {
+    void fail(const Error& error) const {
         auto pending  = Vec<Pending>::make();
         auto outgoing = Vec<Outbound>::make();
         {

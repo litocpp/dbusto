@@ -16,8 +16,9 @@ export struct TestPlayerState {
     i64    position { 17 };
     int    writes {};
 };
+export using SharedTestPlayerState = rstd::sync::Arc<rstd::sync::Mutex<TestPlayerState>>;
 export struct [[pmacro::attr("dbusto-macro::interface", "org.example.Player")]] TestPlayer {
-    rstd::sync::Arc<TestPlayerState> state;
+    SharedTestPlayerState state;
 
     [[pmacro::helper("dbusto-macro::interface", "method", "Echo", "s", "s")]]
     auto echo(const dbusto::Message& call) -> rstd::async::coro<dbusto::Result<dbusto::Body>> {
@@ -32,17 +33,18 @@ export struct [[pmacro::attr("dbusto-macro::interface", "org.example.Player")]] 
                      "true",
                      "set_volume")]]
     auto volume() -> rstd::async::coro<dbusto::Result<dbusto::Value>> {
-        co_return Ok(dbusto::Value::Floating(state->volume));
+        co_return Ok(dbusto::Value::Floating(state->lock().unwrap()->volume));
     }
     auto set_volume(const dbusto::Value& value) -> rstd::async::coro<dbusto::Result<empty>> {
         co_await rstd::async::yield_now();
-        state->volume = value.as_Floating().value;
-        ++state->writes;
+        auto player = state->lock().unwrap();
+        player->volume = value.as_Floating().value;
+        ++player->writes;
         co_return Ok(empty {});
     }
     [[pmacro::helper("dbusto-macro::interface", "property", "Position", "x", "read", "false")]]
     auto position() -> rstd::async::coro<dbusto::Result<dbusto::Value>> {
-        co_return Ok(dbusto::Value::Int64(state->position));
+        co_return Ok(dbusto::Value::Int64(state->lock().unwrap()->position));
     }
     [[pmacro::helper("dbusto-macro::interface", "property", "Metadata", "a{sv}", "read", "true")]]
     auto metadata() -> rstd::async::coro<dbusto::Result<dbusto::Value>> {
