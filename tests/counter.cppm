@@ -37,7 +37,7 @@ export struct [[pmacro::attr("dbusto-macro::interface", "org.example.Player")]] 
     }
     auto set_volume(const dbusto::Value& value) -> rstd::async::coro<dbusto::Result<empty>> {
         co_await rstd::async::yield_now();
-        auto player = state->lock().unwrap();
+        auto player    = state->lock().unwrap();
         player->volume = value.as_Floating().value;
         ++player->writes;
         co_return Ok(empty {});

@@ -218,7 +218,8 @@ auto binding_bus_checks(dbusto::Connection connection) -> async::coro<dbusto::Re
     auto matched = co_await connection.add_match("type='signal',path='/test'"_str);
     if (matched.is_err()) co_return matched;
     auto changed = dbusto::PropertyMap::make();
-    changed.insert(String::make("Volume"_str), dbusto::Value::Floating(state->lock().unwrap()->volume));
+    changed.insert(String::make("Volume"_str),
+                   dbusto::Value::Floating(state->lock().unwrap()->volume));
     auto notification =
         object.properties_changed(TestPlayer::dbus_interface(), rstd::move(changed));
     if (notification.is_err()) co_return Err(rstd::move(notification).unwrap_err());

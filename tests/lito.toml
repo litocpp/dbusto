@@ -11,4 +11,4 @@ dbusto = { path = "../dbusto" }
 rstd-std = "0.1.13"
 rstd-test = "0.1.13"
 rstd-nostd = { version = "0.1.13", usage = "link" }
-dbusto-macro = "0.1.0"
+dbusto-macro = "0.1.1"
