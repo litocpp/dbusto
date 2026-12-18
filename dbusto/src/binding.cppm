@@ -33,6 +33,15 @@ DBUSTO_SCALAR(u64, UInt64, "t"_str)
 DBUSTO_SCALAR(double, Floating, "d"_str)
 #undef DBUSTO_SCALAR
 template<>
+struct Codec<UnixFd> {
+    static auto signature() -> String { return String::make("h"_str); }
+    static auto encode(UnixFd value) -> Value { return Value::FileDescriptor(rstd::move(value)); }
+    static auto decode(const Value& value) -> Result<UnixFd> {
+        if (! value.is_FileDescriptor()) return Err(type_error());
+        return Ok(value.as_FileDescriptor().value.clone());
+    }
+};
+template<>
 struct Codec<String> {
     static auto signature() -> String { return String::make("s"_str); }
     static auto encode(String value) -> Value { return Value::Text(rstd::move(value)); }

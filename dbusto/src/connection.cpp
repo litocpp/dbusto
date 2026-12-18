@@ -104,7 +104,7 @@ struct Pending {
     async::oneshot::Sender<Result<Message>> sender;
 };
 struct Outbound {
-    Bytes                                 wire;
+    WireMessage                           wire;
     async::oneshot::Sender<Result<empty>> sender;
 };
 struct ConnectionFields {
@@ -119,6 +119,7 @@ struct ConnectionFields {
 };
 struct ConnectionState {
     ConnectionOptions                   options;
+    bool                                unix_fd;
     rstd::sync::Mutex<ConnectionFields> fields;
     async::Mutex<empty>                 writer { empty {} };
     async::Notify                       incoming;
@@ -132,11 +133,13 @@ struct ConnectionState {
     };
     async::Mutex<CloseState> closing { CloseState {} };
     ConnectionState(ConnectionOptions     options,
+                    bool                  unix_fd,
                     rstd::net::UnixStream socket,
                     String                name,
                     async::Notify         notify,
                     async::Notify         outgoing)
         : options(options),
+          unix_fd(unix_fd),
           fields(ConnectionFields { Some(rstd::move(socket)), rstd::move(name) }),
           incoming(rstd::move(notify)),
           outgoing(rstd::move(outgoing)) {}
@@ -144,8 +147,10 @@ struct ConnectionState {
         auto pending  = Vec<Pending>::make();
         auto outgoing = Vec<Outbound>::make();
         {
-            auto fields      = this->fields.lock().unwrap();
-            fields->closed   = true;
+            auto fields    = this->fields.lock().unwrap();
+            fields->closed = true;
+            // A closed connection must not retain unread descriptor attachments.
+            if (unix_fd) fields->incoming.clear();
             pending          = rstd::move(fields->pending);
             fields->pending  = Vec<Pending>::make();
             outgoing         = rstd::move(fields->outgoing);
@@ -157,37 +162,53 @@ struct ConnectionState {
         incoming.notifier().notify();
     }
 };
-auto closed_io() -> async::coro<rstd::io::Result<Bytes>> {
-    co_return Err(
-        rstd::io::Error::from_kind(rstd::io::ErrorKind { rstd::io::ErrorKind::NotConnected }));
-}
-auto receive(const Arc<ConnectionState>& state, usize size)
-    -> async::coro<rstd::io::Result<Bytes>> {
+auto socket_io(const Arc<ConnectionState>& state, auto start) {
+    using Op    = decltype(start(rstd::declval<rstd::net::UnixStream&>()));
     auto fields = state->fields.lock().unwrap();
-    if (fields->closed || fields->socket.is_none()) return closed_io();
-    return fields->socket->recv(size);
-}
-auto read_exact(Arc<ConnectionState> state, usize size) -> async::coro<Result<Bytes>> {
-    auto bytes = Vec<u8>::make();
-    while (bytes.len() < size) {
-        auto part = co_await receive(state, size - bytes.len());
-        if (part.is_err()) co_return Err(Error::Io(rstd::move(part).unwrap_err()));
-        if (part->is_empty()) co_return Err(Error::Closed());
-        bytes.extend_from_slice(part->as_slice());
-    }
-    co_return Ok(Bytes::copy_from_slice(bytes.as_slice()));
+    if (fields->closed || ! fields->socket) return None<Op>();
+    return Some(start(*fields->socket));
 }
 auto read_message(Arc<ConnectionState> state) -> async::coro<Result<Message>> {
-    auto prefix = co_await read_exact(state.clone(), usize(16));
-    if (prefix.is_err()) co_return Err(rstd::move(prefix).unwrap_err());
-    auto size = frame_size(prefix->as_slice(), state->options.limits);
-    if (size.is_err()) co_return Err(rstd::move(size).unwrap_err());
-    auto rest = co_await read_exact(state.clone(), **size - usize(16));
-    if (rest.is_err()) co_return Err(rstd::move(rest).unwrap_err());
-    auto wire = Vec<u8>::make();
-    wire.extend_from_slice(prefix->as_slice());
-    wire.extend_from_slice(rest->as_slice());
-    co_return decode(Bytes::copy_from_slice(wire.as_slice()), state->options.limits);
+    const auto  limits = state->options.limits;
+    Vec<u8>     bytes;
+    WireMessage wire;
+    // Never read into the next frame. Descriptors can arrive with any byte of this frame.
+    usize target(16);
+    while (bytes.len() < target) {
+        const auto remaining = target - bytes.len();
+#if RSTD_OS_LINUX
+        if (state->unix_fd) {
+            auto op = socket_io(state, [&](const auto& socket) {
+                return socket.recv_with_fds(remaining, limits.unix_fds - wire.fds.len());
+            });
+            if (! op) co_return Err(Error::Closed());
+            auto part = co_await rstd::move(*op);
+            if (! part) co_return Err(Error::Io(rstd::move(part).unwrap_err()));
+            if (part->data.is_empty()) co_return Err(Error::Closed());
+            bytes.extend_from_slice(part->data.as_slice());
+            for (auto& fd : part->fds)
+                wire.fds.push(Arc<rstd::os::fd::OwnedFd>::make(rstd::move(fd)));
+        } else
+#endif
+        {
+            auto op = socket_io(state, [&](const auto& socket) {
+                return socket.recv(remaining);
+            });
+            if (! op) co_return Err(Error::Closed());
+            auto part = co_await rstd::move(*op);
+            if (! part) co_return Err(Error::Io(rstd::move(part).unwrap_err()));
+            if (part->is_empty()) co_return Err(Error::Closed());
+            bytes.extend_from_slice(part->as_slice());
+        }
+        if (bytes.len() == usize(16)) {
+            auto size = frame_size(bytes.as_slice(), limits);
+            if (! size) co_return Err(rstd::move(size).unwrap_err());
+            target = **size;
+        }
+    }
+    wire.data = Bytes::copy_from_slice(bytes.as_slice());
+    if (! state->unix_fd) co_return decode(rstd::move(wire.data), limits);
+    co_return decode_with_fds(rstd::move(wire), limits);
 }
 auto close_state(Arc<ConnectionState> state) -> async::coro<Result<empty>> {
     state->fail(Error::Closed());
@@ -219,13 +240,21 @@ struct WriteTicket {
         if (! complete) state->fail(Error::Closed());
     }
 };
-auto write_bytes(Arc<ConnectionState> state, Bytes wire) -> async::coro<Result<empty>> {
+auto prepare_wire(const ConnectionState& state, const Message& message) -> Result<WireMessage> {
+    auto wire = encode_with_fds(message, state.options.limits);
+    if (wire && ! wire->fds.is_empty() && ! state.unix_fd)
+        return Err(Error::Unsupported(String::make("Unix FD transfer not negotiated"_str)));
+    return wire;
+}
+auto write_bytes(Arc<ConnectionState> state, WireMessage wire) -> async::coro<Result<empty>> {
     auto lock      = co_await state->writer.lock();
-    auto operation = [&]() -> Option<async::coro<rstd::io::Result<usize>>> {
-        auto fields = state->fields.lock().unwrap();
-        if (fields->closed || fields->socket.is_none()) return None();
-        return Some(fields->socket->send_all(rstd::move(wire)));
-    }();
+    auto operation = socket_io(state, [&](const auto& socket) {
+#if RSTD_OS_LINUX
+        if (! wire.fds.is_empty())
+            return socket.send_all_with_fds(rstd::move(wire.data), rstd::move(wire.fds));
+#endif
+        return socket.send_all(rstd::move(wire.data));
+    });
     if (operation.is_none()) co_return Err(Error::Closed());
     WriteTicket ticket { state.clone() };
     auto        result = co_await async::timeout(async::into_future(rstd::move(*operation)),
@@ -236,12 +265,12 @@ auto write_bytes(Arc<ConnectionState> state, Bytes wire) -> async::coro<Result<e
     co_return Ok(empty {});
 }
 auto write_message(Arc<ConnectionState> state, Message message) -> async::coro<Result<empty>> {
-    auto wire = encode(message, state->options.limits);
+    auto wire = prepare_wire(*state, message);
     if (wire.is_err()) co_return Err(rstd::move(wire).unwrap_err());
     co_return co_await write_bytes(state.clone(), rstd::move(*wire));
 }
 auto send_owned(Arc<ConnectionState> state, Message message) -> async::coro<Result<empty>> {
-    auto wire = encode(message, state->options.limits);
+    auto wire = prepare_wire(*state, message);
     if (wire.is_err()) co_return Err(rstd::move(wire).unwrap_err());
     auto channel = async::oneshot::channel<Result<empty>>();
     {
@@ -366,6 +395,10 @@ auto drive(Arc<ConnectionState> state) -> async::coro<Result<empty>> {
         bool                                            overflow = false;
         {
             auto fields = state->fields.lock().unwrap();
+            if (fields->closed) {
+                failure = Some(Error::Closed());
+                break;
+            }
             if (message->type == MessageType::MethodReturn || message->type == MessageType::Error) {
                 for (usize i; i < fields->pending.len(); ++i)
                     if (fields->pending[i].serial == message->reply_serial &&
@@ -405,6 +438,9 @@ auto Connection::clone() const -> Connection {
 auto Connection::unique_name() const -> String {
     auto fields = state_->fields.lock().unwrap();
     return fields->unique_name.clone();
+}
+auto Connection::supports_unix_fd() const -> bool {
+    return state_->unix_fd;
 }
 auto Connection::call(Message message) const -> async::coro<Result<Message>> {
     return call_owned(state_.clone(), rstd::move(message));
@@ -519,8 +555,21 @@ auto uid_owned(Connection connection, String name) -> async::coro<Result<u32>> {
 auto Connection::peer_uid(ref<str> name) const -> async::coro<Result<u32>> {
     return uid_owned(clone(), String::make(name));
 }
-auto authenticate(rstd::net::UnixStream& socket, ref<str> expected_guid)
-    -> async::coro<Result<empty>> {
+auto auth_line(rstd::net::UnixStream& socket) -> async::coro<Result<String>> {
+    auto line = String::make();
+    for (;;) {
+        auto received = co_await socket.recv(usize(1));
+        if (received.is_err()) co_return Err(Error::Io(rstd::move(received).unwrap_err()));
+        if (received->is_empty()) co_return Err(Error::Closed());
+        auto byte = received->as_slice()[usize()].to_primitive();
+        if (byte == 0 || byte >= 128) co_return Err(Error::Authentication());
+        line.push(char(byte));
+        if (line.len() > usize(4096)) co_return Err(Error::LimitExceeded());
+        if (line.as_str().ends_with("\r\n"_str)) co_return Ok(rstd::move(line));
+    }
+}
+auto authenticate(rstd::net::UnixStream& socket, ref<str> expected_guid, bool negotiate_unix_fd)
+    -> async::coro<Result<bool>> {
     auto        uid    = rstd::format("{}", rstd::os::unix::process::current_uid());
     auto        auth   = String::make("\0AUTH EXTERNAL "_str);
     const char* digits = "0123456789abcdef";
@@ -532,35 +581,52 @@ auto authenticate(rstd::net::UnixStream& socket, ref<str> expected_guid)
     auth.push_str("\r\n"_str);
     auto sent = co_await socket.send_all(Bytes::copy_from_slice(auth.as_str().as_bytes()));
     if (sent.is_err()) co_return Err(Error::Io(rstd::move(sent).unwrap_err()));
-    auto line = String::make();
-    for (;;) {
-        auto received = co_await socket.recv(usize(1));
-        if (received.is_err()) co_return Err(Error::Io(rstd::move(received).unwrap_err()));
-        if (received->is_empty()) co_return Err(Error::Closed());
-        line.push(char(received->as_slice()[usize()].to_primitive()));
-        if (line.len() > usize(4096)) co_return Err(Error::LimitExceeded());
-        if (line.as_str().ends_with("\r\n"_str)) break;
-    }
-    if (! line.as_str().starts_with("OK "_str)) co_return Err(Error::Authentication());
-    auto guid = text_part(line.as_str(), usize(3), Some(line.len() - usize(5)));
+    auto line = co_await auth_line(socket);
+    if (! line) co_return Err(rstd::move(line).unwrap_err());
+    if (! line->as_str().starts_with("OK "_str)) co_return Err(Error::Authentication());
+    auto guid = text_part(line->as_str(), usize(3), Some(line->len() - usize(5)));
     if (! valid_guid(guid) || (! expected_guid.is_empty() && expected_guid != guid))
         co_return Err(Error::Authentication());
+    bool agreed = false;
+#if RSTD_OS_LINUX
+    if (negotiate_unix_fd) {
+        sent = co_await socket.send_all(Bytes::copy_from_slice("NEGOTIATE_UNIX_FD\r\n"_bytes));
+        if (! sent) co_return Err(Error::Io(rstd::move(sent).unwrap_err()));
+        auto reply = co_await auth_line(socket);
+        if (! reply) co_return Err(rstd::move(reply).unwrap_err());
+        agreed = reply->as_str() == "AGREE_UNIX_FD\r\n"_str;
+        if (! agreed && reply->as_str() != "ERROR\r\n"_str &&
+            ! reply->as_str().starts_with("ERROR "_str))
+            co_return Err(Error::Authentication());
+    }
+#else
+    (void)negotiate_unix_fd;
+#endif
     sent = co_await socket.send_all(Bytes::copy_from_slice("BEGIN\r\n"_bytes));
     if (sent.is_err()) co_return Err(Error::Io(rstd::move(sent).unwrap_err()));
-    co_return Ok(empty {});
+    co_return Ok(agreed);
 }
 auto connect_one(Address address, ConnectionOptions options) -> async::coro<Result<Connected>> {
     auto socket =
         co_await rstd::net::UnixStream::connect(rstd::move(address.name), address.abstract);
     if (socket.is_err()) co_return Err(Error::Io(rstd::move(socket).unwrap_err()));
-    auto authenticated = co_await authenticate(*socket, address.guid.as_str());
+#if RSTD_OS_LINUX
+    options.limits.unix_fds =
+        rstd::cmp::min(options.limits.unix_fds, rstd::net::UnixStream::max_unix_fds);
+#endif
+    auto authenticated =
+        co_await authenticate(*socket, address.guid.as_str(), options.negotiate_unix_fd);
     if (authenticated.is_err()) co_return Err(rstd::move(authenticated).unwrap_err());
     auto notify = async::Notify::make();
     if (notify.is_err()) co_return Err(Error::Io(rstd::move(notify).unwrap_err()));
     auto outgoing = async::Notify::make();
     if (outgoing.is_err()) co_return Err(Error::Io(rstd::move(outgoing).unwrap_err()));
-    auto state = Arc<ConnectionState>::make(
-        options, rstd::move(*socket), String::make(), rstd::move(*notify), rstd::move(*outgoing));
+    auto state   = Arc<ConnectionState>::make(options,
+                                              *authenticated,
+                                              rstd::move(*socket),
+                                              String::make(),
+                                              rstd::move(*notify),
+                                              rstd::move(*outgoing));
     auto hello   = bus_call("Hello"_str);
     hello.serial = u32(1);
     auto sent    = co_await write_message(state.clone(), rstd::move(hello));

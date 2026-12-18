@@ -110,3 +110,55 @@ TEST(DBusWire, RejectsMalformedAndBoundedInput) {
         EXPECT_TRUE(decode(rstd::move(truncated)).is_err());
     }
 }
+TEST(DBusWire, UnixFileDescriptorsUseAttachedIndices) {
+    for (auto endian : { Endian::Little, Endian::Big }) {
+        auto   file = rstd::fs::File::open("/dev/null"_str).unwrap();
+        UnixFd fd(rstd::move(file).into_owned_fd());
+        auto   message = method_call("org.example.Dbusto"_str,
+                                     "/"_str,
+                                     "org.example.Dbusto"_str,
+                                     "Transfer"_str,
+                                     pack(fd.clone(), Codec<UnixFd>::encode(fd.clone())));
+        message.serial = u32(7);
+        message.endian = endian;
+        EXPECT_EQ(body_signature(message.body).as_str(), "hv"_str);
+        auto wire = encode_with_fds(message.clone()).unwrap();
+        EXPECT_EQ(wire.fds.len(), usize(1));
+        EXPECT_TRUE(encode(message).is_err());
+        EXPECT_TRUE(encode_body(message.body).is_err());
+        auto bytes = decode(wire.data.clone());
+        EXPECT_TRUE(bytes.is_err() && bytes.unwrap_err().is_Unsupported());
+        auto missing = decode_with_fds(WireMessage { wire.data.clone(), {} });
+        EXPECT_TRUE(missing.is_err() && missing.unwrap_err().is_InvalidMessage());
+        auto decoded = decode_with_fds(rstd::move(wire)).unwrap();
+        auto output  = unpack<UnixFd, Value>(decoded.body).unwrap();
+        ASSERT_TRUE(output.get<1>().is_FileDescriptor());
+        EXPECT_EQ(output.get<0>().as_fd().as_raw_fd(),
+                  output.get<1>().as_FileDescriptor().value.as_fd().as_raw_fd());
+    }
+}
+TEST(DBusWire, RejectsBadUnixFileDescriptors) {
+    auto message   = method_call("org.example.Dbusto"_str,
+                                 "/"_str,
+                                 "org.example.Dbusto"_str,
+                                 "Transfer"_str,
+                                 pack(UnixFd(rstd::os::fd::OwnedFd {})));
+    message.serial = u32(7);
+    EXPECT_TRUE(encode_with_fds(message).is_err());
+    auto file    = rstd::fs::File::open("/dev/null"_str).unwrap();
+    message.body = pack(UnixFd(rstd::move(file).into_owned_fd()));
+    Limits limits;
+    limits.unix_fds = usize();
+    EXPECT_TRUE(encode_with_fds(message, limits).is_err());
+    EXPECT_TRUE(decode_with_fds(encode_with_fds(message).unwrap(), limits).is_err());
+    auto surplus = encode_with_fds(message).unwrap();
+    auto extra   = surplus.fds[usize()].clone();
+    surplus.fds.push(rstd::move(extra));
+    EXPECT_TRUE(decode_with_fds(rstd::move(surplus)).is_err());
+    auto wire     = encode_with_fds(message).unwrap();
+    auto mutation = Vec<u8>::make();
+    mutation.extend_from_slice(wire.data.as_slice());
+    mutation[mutation.len() - usize(4)] = u8(1);
+    wire.data                           = Bytes::copy_from_slice(mutation.as_slice());
+    EXPECT_TRUE(decode_with_fds(rstd::move(wire)).is_err());
+}

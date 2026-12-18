@@ -114,6 +114,9 @@ auto Value::clone() const -> Value {
         RSTD_CASE(Floating, x) {
             return Floating(x);
         }
+        RSTD_CASE(FileDescriptor, fd) {
+            return FileDescriptor(fd.clone());
+        }
         RSTD_CASE(Text, x) {
             return Text(x.clone());
         }
@@ -174,6 +177,9 @@ auto Value::signature() const -> String {
         }
         RSTD_CASE(Floating) {
             return String::make("d"_str);
+        }
+        RSTD_CASE(FileDescriptor) {
+            return String::make("h"_str);
         }
         RSTD_CASE(Text) {
             return String::make("s"_str);
@@ -334,7 +340,9 @@ auto valid_bus_name(ref<str> text) -> bool {
     return dotted_name(text, true);
 }
 
+using SharedFd = rstd::sync::Arc<rstd::os::fd::OwnedFd>;
 class Encoder {
+    Vec<SharedFd> fds_;
     Vec<u8>       data_ = Vec<u8>::make();
     Endian        endian_;
     Limits        limits_;
@@ -431,6 +439,24 @@ public:
                 align(usize(8));
                 number(__builtin_bit_cast(rstd::uint64_t, x), 8);
             }
+            RSTD_CASE(FileDescriptor, fd) {
+                if (! fd.is_open()) {
+                    fail("invalid Unix file descriptor"_str);
+                    return;
+                }
+                // Multiple references to a shared descriptor use one ancillary slot.
+                usize index {};
+                while (index < fds_.len() && ! SharedFd::ptr_eq(fds_[index], fd.fd_)) ++index;
+                if (index == fds_.len()) {
+                    if (index >= limits_.unix_fds) {
+                        error_ = Some(Error::LimitExceeded());
+                        return;
+                    }
+                    fds_.push(fd.fd_.clone());
+                }
+                align(usize(4));
+                number(index.to_primitive(), 4);
+            }
             RSTD_CASE(Text, x) {
                 text(x.as_str(), false);
             }
@@ -488,6 +514,7 @@ public:
             }
         }
     }
+    auto take_fds() -> Vec<SharedFd> { return rstd::move(fds_); }
     auto finish() -> Result<Bytes> {
         if (error_.is_some()) return Err(error_.take().unwrap());
         return Ok(Bytes::copy_from_slice(data_.as_slice()));
@@ -495,17 +522,19 @@ public:
 };
 
 class Decoder {
-    Bytes         bytes_;
-    Endian        endian_;
-    Limits        limits_;
-    usize         cursor_ {};
-    usize         end_;
-    usize         nodes_ {};
-    Option<Error> error_;
+    slice<SharedFd> fds_;
+    Bytes           bytes_;
+    Endian          endian_;
+    Limits          limits_;
+    usize           cursor_ {};
+    usize           end_;
+    usize           nodes_ {};
+    Option<Error>   error_;
 
 public:
-    Decoder(Bytes bytes, Endian endian, Limits limits, usize start = {})
-        : bytes_(rstd::move(bytes)),
+    Decoder(Bytes bytes, Endian endian, Limits limits, slice<SharedFd> fds, usize start = {})
+        : fds_(fds),
+          bytes_(rstd::move(bytes)),
           endian_(endian),
           limits_(limits),
           cursor_(start),
@@ -574,6 +603,14 @@ public:
         case 'u': return Value::UInt32(u32(static_cast<rstd::uint32_t>(number(4))));
         case 'x': return Value::Int64(i64(static_cast<rstd::int64_t>(number(8))));
         case 't': return Value::UInt64(u64(number(8)));
+        case 'h': {
+            auto index = usize(number(4));
+            if (index >= fds_.len()) {
+                fail("Unix file descriptor index out of bounds"_str);
+                return Value::Byte(u8());
+            }
+            return Value::FileDescriptor(UnixFd(fds_[index].clone()));
+        }
         case 'd': {
             auto n = number(8);
             return Value::Floating(__builtin_bit_cast(double, n));
@@ -633,9 +670,7 @@ public:
             return Value::Variant(
                 Box<Value>::make(value(parsed->types()[usize()], depth + usize(1))));
         }
-        default:
-            error_ = Some(Error::Unsupported(String::make("Unix FD transfer"_str)));
-            return Value::Byte(u8());
+        default: fail("unknown D-Bus type"_str); return Value::Byte(u8());
         }
     }
     auto result() -> Result<empty> {
@@ -643,18 +678,34 @@ public:
         return Ok(empty {});
     }
 };
-auto encode_body(const Body& body, Endian endian, Limits limits) -> Result<Bytes> {
-    auto parsed = Signature::parse(body_signature(body).as_str());
+auto encode_body_with_fds(const Body& body, ref<str> signature, Endian endian, Limits limits)
+    -> Result<WireMessage> {
+    auto parsed = Signature::parse(signature);
     if (parsed.is_err()) return Err(rstd::move(parsed).unwrap_err());
     Encoder encoder(endian, limits);
     for (const auto& value : body) encoder.value(value);
-    return encoder.finish();
+    auto data = encoder.finish();
+    if (data.is_err()) return Err(rstd::move(data).unwrap_err());
+    return Ok(WireMessage { rstd::move(*data), encoder.take_fds() });
 }
-auto decode_body(ref<str> signature, Bytes bytes, Endian endian, Limits limits) -> Result<Body> {
+auto bytes_only(Result<WireMessage> message) -> Result<Bytes> {
+    if (message.is_err()) return Err(rstd::move(message).unwrap_err());
+    if (! message->fds.is_empty())
+        return Err(Error::Unsupported(String::make("Unix FD transfer"_str)));
+    return Ok(rstd::move(message->data));
+}
+auto encode_body(const Body& body, Endian endian, Limits limits) -> Result<Bytes> {
+    return bytes_only(encode_body_with_fds(body, body_signature(body).as_str(), endian, limits));
+}
+auto decode_body_with_fds(ref<str>        signature,
+                          Bytes           bytes,
+                          Endian          endian,
+                          Limits          limits,
+                          slice<SharedFd> fds) -> Result<Body> {
     if (bytes.len() > limits.message_bytes) return Err(Error::LimitExceeded());
     auto parsed = Signature::parse(signature);
     if (parsed.is_err()) return Err(rstd::move(parsed).unwrap_err());
-    Decoder decoder(rstd::move(bytes), endian, limits);
+    Decoder decoder(rstd::move(bytes), endian, limits, fds);
     auto    values = Body::make();
     for (const auto& type : parsed->types()) values.push(decoder.value(type));
     auto checked = decoder.result();
@@ -662,6 +713,9 @@ auto decode_body(ref<str> signature, Bytes bytes, Endian endian, Limits limits) 
     if (decoder.remaining() != usize())
         return Err(bad(decoder.cursor(), "trailing body bytes"_str));
     return Ok(rstd::move(values));
+}
+auto decode_body(ref<str> signature, Bytes bytes, Endian endian, Limits limits) -> Result<Body> {
+    return decode_body_with_fds(signature, rstd::move(bytes), endian, limits, {});
 }
 auto Message::clone() const -> Message {
     return { type,
@@ -722,15 +776,19 @@ auto frame_size(slice<u8> prefix, Limits limits) -> Result<Option<usize>> {
     return Ok(Some(header + body));
 }
 auto encode(const Message& message, Limits limits) -> Result<Bytes> {
+    return bytes_only(encode_with_fds(message, limits));
+}
+auto encode_with_fds(const Message& message, Limits limits) -> Result<WireMessage> {
     if (! message_valid(message)) return Err(bad(usize(), "invalid message fields"_str));
-    auto body = encode_body(message.body, message.endian, limits);
+    auto signature = body_signature(message.body);
+    auto body      = encode_body_with_fds(message.body, signature.as_str(), message.endian, limits);
     if (body.is_err()) return Err(rstd::move(body).unwrap_err());
     Encoder out(message.endian, limits);
     out.byte(message.endian == Endian::Little ? 'l' : 'B');
     out.byte(static_cast<unsigned char>(message.type));
     out.byte(message.flags.to_primitive());
     out.byte(1);
-    out.number(body->len().to_primitive(), 4);
+    out.number(body->data.len().to_primitive(), 4);
     out.number(message.serial.to_primitive(), 4);
     out.number(0, 4);
     auto field = [&](unsigned char code, Value value) {
@@ -745,17 +803,24 @@ auto encode(const Message& message, Limits limits) -> Result<Bytes> {
     if (message.reply_serial != u32()) field(5, Value::UInt32(message.reply_serial));
     if (! message.destination.is_empty()) field(6, Value::Text(message.destination.clone()));
     if (! message.sender.is_empty()) field(7, Value::Text(message.sender.clone()));
-    auto signature = body_signature(message.body);
     if (! signature.is_empty()) field(8, Value::TypeString(rstd::move(signature)));
+    if (! body->fds.is_empty()) field(9, Value::UInt32(rstd::as_cast<u32>(body->fds.len())));
     auto header_length = out.size() - usize(16);
     if (header_length > limits.header_bytes) return Err(Error::LimitExceeded());
     out.patch(usize(12), header_length);
     out.align(usize(8));
-    out.raw(body->as_slice());
-    return out.finish();
+    out.raw(body->data.as_slice());
+    auto data = out.finish();
+    if (data.is_err()) return Err(rstd::move(data).unwrap_err());
+    return Ok(WireMessage { rstd::move(*data), rstd::move(body->fds) });
 }
-auto decode(Bytes wire, Limits limits) -> Result<Message> {
-    auto expected = frame_size(wire.as_slice(), limits);
+auto decode_message(WireMessage frame, Limits limits, bool unix_fd) -> Result<Message> {
+    if (frame.fds.len() > limits.unix_fds) return Err(Error::LimitExceeded());
+    for (const auto& fd : frame.fds)
+        if (! fd || ! fd->is_open()) return Err(bad(usize(), "invalid Unix file descriptor"_str));
+    auto& wire = frame.data;
+    usize fd_count {};
+    auto  expected = frame_size(wire.as_slice(), limits);
     if (expected.is_err()) return Err(rstd::move(expected).unwrap_err());
     if (expected->is_none() || **expected != wire.len())
         return Err(bad(usize(), "incomplete frame"_str));
@@ -766,7 +831,7 @@ auto decode(Bytes wire, Limits limits) -> Result<Message> {
     message.serial      = u32(static_cast<rstd::uint32_t>(
         load_u32(wire.as_slice(), usize(8), message.endian).to_primitive()));
     auto     header_end = usize(16) + load_u32(wire.as_slice(), usize(12), message.endian);
-    Decoder  header(wire.clone(), message.endian, limits, usize(16));
+    Decoder  header(wire.clone(), message.endian, limits, frame.fds.as_slice(), usize(16));
     auto     signature = String::make();
     unsigned seen {};
     auto     variant_type = Signature::parse("v"_str).unwrap();
@@ -791,8 +856,8 @@ auto decode(Bytes wire, Limits limits) -> Result<Message> {
                 return Err(bad(header.cursor(), "wrong integer header type"_str));
             if (code == 5)
                 message.reply_serial = value.as_UInt32().value;
-            else if (value.as_UInt32().value != u32())
-                return Err(Error::Unsupported(String::make("Unix FD transfer"_str)));
+            else
+                fd_count = usize(value.as_UInt32().value.to_primitive());
         } else if (code == 8) {
             if (! value.is_TypeString())
                 return Err(bad(header.cursor(), "wrong signature header type"_str));
@@ -809,6 +874,10 @@ auto decode(Bytes wire, Limits limits) -> Result<Message> {
             }
         }
     }
+    if (! unix_fd && fd_count != usize())
+        return Err(Error::Unsupported(String::make("Unix FD transfer"_str)));
+    if (fd_count != frame.fds.len())
+        return Err(bad(header.cursor(), "Unix file descriptor count mismatch"_str));
     if (header.cursor() != header_end)
         return Err(bad(header.cursor(), "invalid header length"_str));
     header.align(usize(8));
@@ -816,11 +885,20 @@ auto decode(Bytes wire, Limits limits) -> Result<Message> {
     if (checked.is_err()) return Err(rstd::move(checked).unwrap_err());
     auto body_bytes = Vec<u8>::make();
     for (auto i = header.cursor(); i < wire.len(); ++i) body_bytes.push(wire.as_slice()[i]);
-    auto body = decode_body(
-        signature.as_str(), Bytes::copy_from_slice(body_bytes.as_slice()), message.endian, limits);
+    auto body = decode_body_with_fds(signature.as_str(),
+                                     Bytes::copy_from_slice(body_bytes.as_slice()),
+                                     message.endian,
+                                     limits,
+                                     frame.fds.as_slice());
     if (body.is_err()) return Err(rstd::move(body).unwrap_err());
     message.body = rstd::move(body).unwrap();
     if (! message_valid(message)) return Err(bad(usize(), "invalid required message fields"_str));
     return Ok(rstd::move(message));
+}
+auto decode(Bytes wire, Limits limits) -> Result<Message> {
+    return decode_message(WireMessage { rstd::move(wire), {} }, limits, false);
+}
+auto decode_with_fds(WireMessage frame, Limits limits) -> Result<Message> {
+    return decode_message(rstd::move(frame), limits, true);
 }
 } // namespace dbusto

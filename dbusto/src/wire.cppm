@@ -34,6 +34,7 @@ struct Limits {
     usize header_bytes { 65536 };
     usize values { 65536 };
     usize depth { 32 };
+    usize unix_fds { 16 };
 };
 enum class Endian
 {
@@ -56,6 +57,22 @@ public:
     auto        text() const -> ref<str>;
     auto        types() const -> slice<Type>;
 };
+/// A clone shares the same open descriptor. as_fd() borrows it from this value.
+class UnixFd {
+    using Shared = rstd::sync::Arc<rstd::os::fd::OwnedFd>;
+    Shared fd_;
+    explicit UnixFd(Shared fd): fd_(rstd::move(fd)) {}
+    friend class Encoder;
+    friend class Decoder;
+
+public:
+    explicit UnixFd(rstd::os::fd::OwnedFd fd): fd_(Shared::make(rstd::move(fd))) {}
+    auto clone() const -> UnixFd { return UnixFd(fd_.clone()); }
+    auto is_open() const -> bool { return fd_ && fd_->is_open(); }
+    auto as_fd() const noexcept [[clang::lifetimebound]] -> rstd::os::fd::BorrowedFd {
+        return fd_->as_fd();
+    }
+};
 class Value {
     RSTD_ENUM(Value,
               (Byte, (u8 value;)),
@@ -67,6 +84,7 @@ class Value {
               (Int64, (i64 value;)),
               (UInt64, (u64 value;)),
               (Floating, (double value;)),
+              (FileDescriptor, (UnixFd value;)),
               (Text, (String value;)),
               (Path, (String value;)),
               (TypeString, (String value;)),
@@ -116,6 +134,12 @@ struct Message {
     auto        expects_reply() const -> bool;
 };
 auto frame_size(slice<u8> prefix, Limits limits = {}) -> Result<Option<usize>>;
+struct WireMessage {
+    Bytes                                       data;
+    Vec<rstd::sync::Arc<rstd::os::fd::OwnedFd>> fds;
+};
+auto encode_with_fds(const Message& message, Limits limits = {}) -> Result<WireMessage>;
+auto decode_with_fds(WireMessage wire, Limits limits = {}) -> Result<Message>;
 auto encode(const Message& message, Limits limits = {}) -> Result<Bytes>;
 auto decode(Bytes wire, Limits limits = {}) -> Result<Message>;
 } // namespace dbusto

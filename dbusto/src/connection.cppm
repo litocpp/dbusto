@@ -15,6 +15,8 @@ struct ConnectionOptions {
     usize                incoming_messages { 256 };
     rstd::time::Duration setup_timeout = rstd::time::Duration::from_secs(u64(5));
     rstd::time::Duration call_timeout  = rstd::time::Duration::from_secs(u64(25));
+    /// The bus may decline. Check Connection::supports_unix_fd() after connecting.
+    bool negotiate_unix_fd {};
 };
 struct ConnectionState;
 enum class NameClaim
@@ -34,6 +36,7 @@ public:
     ~Connection();
     auto clone() const -> Connection;
     auto unique_name() const -> String;
+    auto supports_unix_fd() const -> bool;
     auto send(Message message) const -> rstd::async::coro<Result<empty>>;
     auto call(Message message) const -> rstd::async::coro<Result<Message>>;
     /// One consumer receives incoming method calls and signals.

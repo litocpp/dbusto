@@ -13,7 +13,16 @@ auto bus_roundtrip(String address) -> async::coro<dbusto::Result<empty>> {
     if (opened.is_err()) co_return Err(rstd::move(opened).unwrap_err());
     auto connection = rstd::move(opened->connection);
     auto driver     = async::spawn(rstd::move(opened->driver).run());
-    auto named      = co_await connection.request_name("org.example.Dbusto"_str);
+    EXPECT_FALSE(connection.supports_unix_fd());
+    auto source      = rstd::fs::File::open("/dev/null"_str).unwrap();
+    auto unsupported = co_await connection.call(
+        dbusto::method_call(connection.unique_name().as_str(),
+                            "/"_str,
+                            "org.example.Dbusto"_str,
+                            "Transfer"_str,
+                            dbusto::pack(dbusto::UnixFd(rstd::move(source).into_owned_fd()))));
+    EXPECT_TRUE(unsupported.is_err() && unsupported.unwrap_err().is_Unsupported());
+    auto named = co_await connection.request_name("org.example.Dbusto"_str);
     if (named.is_err()) {
         (void)co_await connection.close();
         (void)co_await rstd::move(driver);
@@ -103,6 +112,59 @@ TEST(DBusConnection, PrivateBusRoundtrip) {
     if (result.is_err()) rstd::io::eprintln("{}", result.unwrap_err());
     EXPECT_TRUE(result.is_ok());
 }
+#if RSTD_OS_LINUX
+auto fd_exchange(dbusto::Connection connection) -> async::coro<dbusto::Result<empty>> {
+    if (! connection.supports_unix_fd())
+        co_return Err(dbusto::Error::Unsupported(String::make("Unix FD"_str)));
+    auto source = rstd::fs::File::open("/dev/zero"_str).unwrap();
+    auto call = dbusto::method_call(connection.unique_name().as_str(),
+                                    "/"_str,
+                                    "org.example.Dbusto"_str,
+                                    "OpenFile"_str,
+                                    dbusto::pack(String::make(),
+                                                 dbusto::UnixFd(rstd::move(source).into_owned_fd()),
+                                                 dbusto::PropertyMap::make()));
+    auto reply = async::spawn(connection.call(rstd::move(call)));
+    for (;;) {
+        auto incoming = rstd_co_try(co_await connection.next());
+        if (incoming.type != dbusto::MessageType::MethodCall) continue;
+        EXPECT_EQ(dbusto::body_signature(incoming.body).as_str(), "sha{sv}"_str);
+        auto values = rstd_co_try(
+            (dbusto::unpack<String, dbusto::UnixFd, dbusto::PropertyMap>(incoming.body)));
+        auto response = dbusto::method_return(incoming, dbusto::pack(rstd::move(values.get<1>())));
+        rstd_co_try(co_await connection.send(rstd::move(response)));
+        break;
+    }
+    auto joined = co_await rstd::move(reply);
+    if (joined.is_err()) co_return Err(dbusto::Error::Closed());
+    auto               response = rstd_co_try(rstd::move(*joined));
+    auto               output   = rstd_co_try(dbusto::unpack<dbusto::UnixFd>(response.body));
+    rstd::fs::File     file(output.get<0>().as_fd().try_clone_to_owned().unwrap());
+    rstd::array<u8, 1> buffer { u8(42) };
+    EXPECT_EQ(file.read(buffer.as_mut_slice()).unwrap(), usize(1));
+    EXPECT_EQ(buffer[usize()], u8());
+    co_return Ok(empty {});
+}
+auto private_fd_exchange(String address) -> async::coro<dbusto::Result<empty>> {
+    auto opened =
+        rstd_co_try(co_await dbusto::connect(address.as_str(), { .negotiate_unix_fd = true }));
+    auto driver = async::spawn(rstd::move(opened.driver).run());
+    auto checked =
+        co_await async::timeout(async::into_future(fd_exchange(opened.connection.clone())),
+                                rstd::time::Duration::from_secs(u64(5)));
+    (void)co_await opened.connection.close();
+    (void)co_await rstd::move(driver);
+    if (checked.is_err()) co_return Err(dbusto::Error::TimedOut());
+    co_return rstd::move(*checked);
+}
+TEST(DBusConnection, TransfersUnixFileDescriptorsInBothDirections) {
+    auto address = rstd::env::var("DBUSTO_TEST_BUS"_str);
+    if (address.is_err()) GTEST_SKIP();
+    auto result = async::block_on(private_fd_exchange(rstd::move(address).unwrap()));
+    if (result.is_err()) rstd::io::eprintln("{}", result.unwrap_err());
+    EXPECT_TRUE(result.is_ok());
+}
+#endif
 auto claim_name_checks(dbusto::Connection owner, dbusto::Connection contender)
     -> async::coro<dbusto::Result<empty>> {
     auto name  = "org.example.DbustoClaim"_str;
@@ -123,7 +185,23 @@ auto claim_name_checks(dbusto::Connection owner, dbusto::Connection contender)
                                                                 dbusto::pack(String::make(name)))));
     auto actual = rstd_co_try(dbusto::unpack<String>(current.body));
     EXPECT_EQ(actual.get<0>(), owner.unique_name());
+    // Local socket closure can precede the bus releasing the well-known name.
+    auto rule = rstd::format("type='signal',sender='org.freedesktop.DBus',"
+                             "interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{}'",
+                             name);
+    rstd_co_try(co_await contender.add_match(rule.as_str()));
     rstd_co_try(co_await owner.close());
+    for (;;) {
+        auto event = rstd_co_try(co_await contender.next());
+        if (event.type != dbusto::MessageType::Signal ||
+            event.member.as_str() != "NameOwnerChanged"_str)
+            continue;
+        auto change = rstd_co_try((dbusto::unpack<String, String, String>(event.body)));
+        if (change.get<0>().as_str() != name) continue;
+        EXPECT_EQ(change.get<1>(), actual.get<0>());
+        EXPECT_TRUE(change.get<2>().is_empty());
+        break;
+    }
     auto reclaimed = rstd_co_try(co_await contender.claim_name(name));
     EXPECT_EQ(reclaimed, dbusto::NameClaim::PrimaryOwner);
     co_return Ok(empty {});
