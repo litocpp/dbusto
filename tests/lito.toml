@@ -8,7 +8,7 @@ link-stdlib = false
 
 [dependencies]
 dbusto = { path = "../dbusto" }
-rstd-std = "0.1.13"
-rstd-test = "0.1.13"
-rstd-nostd = { version = "0.1.13", usage = "link" }
-dbusto-macro = "0.1.1"
+rstd-std = "0.1.23"
+rstd-test = "0.1.23"
+rstd-nostd = { version = "0.1.23", usage = "link" }
+dbusto-macro = "0.1.2"

@@ -1,3 +1,12 @@
+<release version="0.1.2" date="2026-12-19">
+  <description>
+    <ul>
+      <li>Enable Unix file descriptor passing with ConnectionOptions::negotiate_unix_fd and check bus support with Connection::supports_unix_fd.</li>
+      <li>Send and receive UnixFd values in D-Bus messages and limit the number of descriptors per message with Limits::unix_fds.</li>
+      <li>Require rstd 0.1.23 for UnixStream file descriptor passing.</li>
+    </ul>
+  </description>
+</release>
 <release version="0.1.1" date="2026-12-11">
   <description>
     <ul>
